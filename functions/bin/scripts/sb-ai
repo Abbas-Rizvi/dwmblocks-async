@@ -1,0 +1,10 @@
+#!/bin/sh
+case "$BLOCK_BUTTON" in
+    1) "$HOME/programs/dwmblocks-async/functions/bin/scripts/toggle-popup" ai-popup ;;
+esac
+
+if [ -x "$HOME/.local/bin/ai-quota" ]; then
+    q=$("$HOME/.local/bin/ai-quota" 2>/dev/null | head -n 1)
+    [ -n "$q" ] && printf "✦ %s\n" "$q" && exit 0
+fi
+printf "✦ AI\n"

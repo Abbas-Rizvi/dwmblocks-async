@@ -1,3 +1,5 @@
+#include <unistd.h>
+#include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -5,14 +7,17 @@
 #include <X11/keysym.h>
 #include <X11/Xft/Xft.h>
 
-#define WIN_W       260
-#define WIN_H       146
+#define WIN_W       280
 #define BAR_H       22
 #define SLIDER_X    16
 #define SLIDER_W    (WIN_W - 32)
 #define SLIDER_H    14
-#define VOL_Y       44
-#define MIC_Y       108
+#define VOL_Y       40
+#define MIC_Y       98
+#define SINK_HDR_Y  140
+#define SINK_LIST_Y 150
+#define ROW_H       22
+#define MAX_SINKS   6
 
 #define COL_BG      "#282a36"
 #define COL_TRACK   "#44475a"
@@ -21,12 +26,63 @@
 #define COL_FG      "#f8f8f2"
 #define FONT_NAME   "Liberation Mono:size=10"
 
+typedef struct {
+    int id;
+    int is_default;
+    char name[48];
+} Sink;
+
+static Sink sinks[MAX_SINKS];
+static int sink_count = 0;
+
+static void load_sinks(void) {
+    sink_count = 0;
+    FILE *p = popen("wpctl status", "r");
+    if (!p) return;
+
+    char line[256];
+    int in_audio = 0, in_sinks = 0;
+    while (fgets(line, sizeof(line), p) && sink_count < MAX_SINKS) {
+        if (strstr(line, "Audio")) { in_audio = 1; continue; }
+        if (in_audio && strstr(line, "Video")) break;
+        if (in_audio && strstr(line, "Sinks:")) { in_sinks = 1; continue; }
+        if (in_sinks && (strstr(line, "Sources:") || strstr(line, "Filters:") || strstr(line, "Streams:"))) {
+            in_sinks = 0;
+            continue;
+        }
+        if (!in_sinks) continue;
+
+        char *dot = strchr(line, '.');
+        if (!dot) continue;
+
+        /* Walk backwards from '.' to find the numeric sink ID */
+        char *num = dot - 1;
+        while (num > line && isdigit((unsigned char)*num)) num--;
+        num++;
+        int id = atoi(num);
+        if (id <= 0) continue;
+
+        int def = (strchr(line, '*') != NULL && strchr(line, '*') < dot);
+        char *name = dot + 1;
+        while (*name == ' ') name++;
+        char *bracket = strstr(name, "[vol:");
+        if (bracket) *bracket = '\0';
+        size_t len = strlen(name);
+        while (len > 0 && (name[len-1] == ' ' || name[len-1] == '\n')) name[--len] = '\0';
+
+        sinks[sink_count].id = id;
+        sinks[sink_count].is_default = def;
+        snprintf(sinks[sink_count].name, sizeof(sinks[sink_count].name), "%s", name);
+        sink_count++;
+    }
+    pclose(p);
+}
+
 static void get_audio(const char *target, int *pct, int *muted) {
     char cmd[64];
     snprintf(cmd, sizeof(cmd), "wpctl get-volume %s", target);
     FILE *p = popen(cmd, "r");
-    *pct = 0;
-    *muted = 0;
+    *pct = 0; *muted = 0;
     if (!p) return;
     char buf[128] = "";
     if (fgets(buf, sizeof(buf), p)) {
@@ -64,13 +120,10 @@ static void draw_slider(Display *dpy, Window win, GC gc, XftDraw *xd, XftFont *f
                         unsigned long track_px, unsigned long accent_px, unsigned long muted_px,
                         const char *label, int y_bar, int val, int is_muted) {
     char buf[64];
-    XftDrawStringUtf8(xd, accent, font, 16, y_bar - 14, (FcChar8 *)label, strlen(label));
-
-    if (is_muted)
-        snprintf(buf, sizeof(buf), "MUTED");
-    else
-        snprintf(buf, sizeof(buf), "%3d%%", val);
-    XftDrawStringUtf8(xd, is_muted ? muted_c : fg, font, WIN_W - 56, y_bar - 14, (FcChar8 *)buf, strlen(buf));
+    XftDrawStringUtf8(xd, accent, font, 16, y_bar - 12, (FcChar8 *)label, strlen(label));
+    if (is_muted) snprintf(buf, sizeof(buf), "MUTED");
+    else          snprintf(buf, sizeof(buf), "%3d%%", val);
+    XftDrawStringUtf8(xd, is_muted ? muted_c : fg, font, WIN_W - 56, y_bar - 12, (FcChar8 *)buf, strlen(buf));
 
     XSetForeground(dpy, gc, track_px);
     XFillRectangle(dpy, win, gc, SLIDER_X, y_bar, SLIDER_W, SLIDER_H);
@@ -85,18 +138,37 @@ static void draw_slider(Display *dpy, Window win, GC gc, XftDraw *xd, XftFont *f
 static void draw(Display *dpy, Window win, GC gc, XftDraw *xd, XftFont *font,
                  XftColor *fg, XftColor *accent, XftColor *muted_c,
                  unsigned long track_px, unsigned long accent_px, unsigned long muted_px,
-                 int vol, int vol_m, int mic, int mic_m) {
+                 int vol, int vol_m, int mic, int mic_m, int hover_sink) {
     XClearWindow(dpy, win);
     draw_slider(dpy, win, gc, xd, font, fg, accent, muted_c, track_px, accent_px, muted_px,
                 "VOLUME", VOL_Y, vol, vol_m);
     draw_slider(dpy, win, gc, xd, font, fg, accent, muted_c, track_px, accent_px, muted_px,
                 "MICROPHONE", MIC_Y, mic, mic_m);
+
+    const char *hdr = "OUTPUTS";
+    XftDrawStringUtf8(xd, accent, font, 16, SINK_HDR_Y, (FcChar8 *)hdr, strlen(hdr));
+
+    for (int i = 0; i < sink_count; i++) {
+        int y = SINK_LIST_Y + i * ROW_H;
+        if (i == hover_sink) {
+            XSetForeground(dpy, gc, track_px);
+            XFillRectangle(dpy, win, gc, 6, y, WIN_W - 12, ROW_H);
+        }
+        char buf[64];
+        snprintf(buf, sizeof(buf), "%c %.26s", sinks[i].is_default ? '*' : ' ', sinks[i].name);
+        XftDrawStringUtf8(xd, sinks[i].is_default ? accent : fg, font, 12, y + 15, (FcChar8 *)buf, strlen(buf));
+    }
+
     XFlush(dpy);
 }
 
 int main(void) {
+    for (int fd = 3; fd < 256; fd++) close(fd);
     Display *dpy = XOpenDisplay(NULL);
     if (!dpy) return 1;
+
+    load_sinks();
+    int win_h = SINK_LIST_Y + (sink_count > 0 ? sink_count : 1) * ROW_H + 10;
 
     int scr = DefaultScreen(dpy);
     Window root = RootWindow(dpy, scr);
@@ -123,9 +195,9 @@ int main(void) {
     swa.override_redirect = True;
     swa.background_pixel = bg.pixel;
     swa.border_pixel = accent.pixel;
-    swa.event_mask = ExposureMask | ButtonPressMask | Button1MotionMask | KeyPressMask;
+    swa.event_mask = ExposureMask | ButtonPressMask | Button1MotionMask | PointerMotionMask | KeyPressMask;
 
-    Window win = XCreateWindow(dpy, root, x, BAR_H, WIN_W, WIN_H, 1,
+    Window win = XCreateWindow(dpy, root, x, BAR_H, WIN_W, win_h, 1,
                                DefaultDepth(dpy, scr), InputOutput, vis,
                                CWOverrideRedirect | CWBackPixel | CWBorderPixel | CWEventMask,
                                &swa);
@@ -143,56 +215,74 @@ int main(void) {
     int vol, vol_m, mic, mic_m;
     get_audio("@DEFAULT_AUDIO_SINK@", &vol, &vol_m);
     get_audio("@DEFAULT_AUDIO_SOURCE@", &mic, &mic_m);
-    draw(dpy, win, gc, xd, font, &fg_c, &acc_c, &mut_c, track.pixel, accent.pixel, muted.pixel, vol, vol_m, mic, mic_m);
 
-    int active_slider = 0; /* 0 = vol, 1 = mic */
+    int active_slider = -1;
+    int hover_sink = -1;
+    draw(dpy, win, gc, xd, font, &fg_c, &acc_c, &mut_c, track.pixel, accent.pixel, muted.pixel, vol, vol_m, mic, mic_m, hover_sink);
+
     int running = 1;
     while (running) {
         XEvent ev;
         XNextEvent(dpy, &ev);
         if (ev.type == Expose) {
-            draw(dpy, win, gc, xd, font, &fg_c, &acc_c, &mut_c, track.pixel, accent.pixel, muted.pixel, vol, vol_m, mic, mic_m);
+            draw(dpy, win, gc, xd, font, &fg_c, &acc_c, &mut_c, track.pixel, accent.pixel, muted.pixel, vol, vol_m, mic, mic_m, hover_sink);
         } else if (ev.type == ButtonPress) {
-            int is_mic = (ev.xbutton.y > 75);
-            active_slider = is_mic;
+            int y = ev.xbutton.y;
             if (ev.xbutton.button == 3) {
                 running = 0;
-            } else if (ev.xbutton.button == 2) {
-                if (is_mic) { toggle_mute("@DEFAULT_AUDIO_SOURCE@", 0); mic_m = !mic_m; }
-                else        { toggle_mute("@DEFAULT_AUDIO_SINK@", 1);   vol_m = !vol_m; }
-                draw(dpy, win, gc, xd, font, &fg_c, &acc_c, &mut_c, track.pixel, accent.pixel, muted.pixel, vol, vol_m, mic, mic_m);
-            } else if (ev.xbutton.button == 4 || ev.xbutton.button == 5) {
-                int delta = (ev.xbutton.button == 4) ? 5 : -5;
-                if (is_mic) {
-                    mic = mic + delta; if (mic < 0) mic = 0; if (mic > 100) mic = 100;
-                    set_audio("@DEFAULT_AUDIO_SOURCE@", mic, 0);
-                } else {
-                    vol = vol + delta; if (vol < 0) vol = 0; if (vol > 100) vol = 100;
-                    set_audio("@DEFAULT_AUDIO_SINK@", vol, 1);
+            } else if (y >= SINK_LIST_Y && ev.xbutton.button == 1) {
+                int idx = (y - SINK_LIST_Y) / ROW_H;
+                if (idx >= 0 && idx < sink_count) {
+                    char cmd[64];
+                    snprintf(cmd, sizeof(cmd), "wpctl set-default %d && pkill -RTMIN+10 dwmblocks", sinks[idx].id);
+                    if (system(cmd) == -1) {}
+                    load_sinks();
+                    get_audio("@DEFAULT_AUDIO_SINK@", &vol, &vol_m);
+                    draw(dpy, win, gc, xd, font, &fg_c, &acc_c, &mut_c, track.pixel, accent.pixel, muted.pixel, vol, vol_m, mic, mic_m, hover_sink);
                 }
-                draw(dpy, win, gc, xd, font, &fg_c, &acc_c, &mut_c, track.pixel, accent.pixel, muted.pixel, vol, vol_m, mic, mic_m);
-            } else if (ev.xbutton.button == 1) {
-                int rel = ev.xbutton.x - SLIDER_X;
-                int nv = (rel * 100) / SLIDER_W;
-                if (nv < 0) nv = 0;
-                if (nv > 100) nv = 100;
-                if (is_mic) { mic = nv; set_audio("@DEFAULT_AUDIO_SOURCE@", mic, 0); }
-                else        { vol = nv; set_audio("@DEFAULT_AUDIO_SINK@", vol, 1); }
-                draw(dpy, win, gc, xd, font, &fg_c, &acc_c, &mut_c, track.pixel, accent.pixel, muted.pixel, vol, vol_m, mic, mic_m);
+            } else if (y < SINK_HDR_Y - 12) {
+                int is_mic = (y > 68);
+                active_slider = is_mic;
+                if (ev.xbutton.button == 2) {
+                    if (is_mic) { toggle_mute("@DEFAULT_AUDIO_SOURCE@", 0); mic_m = !mic_m; }
+                    else        { toggle_mute("@DEFAULT_AUDIO_SINK@", 1);   vol_m = !vol_m; }
+                } else if (ev.xbutton.button == 4 || ev.xbutton.button == 5) {
+                    int delta = (ev.xbutton.button == 4) ? 5 : -5;
+                    if (is_mic) {
+                        mic += delta; if (mic < 0) mic = 0; if (mic > 100) mic = 100;
+                        set_audio("@DEFAULT_AUDIO_SOURCE@", mic, 0);
+                    } else {
+                        vol += delta; if (vol < 0) vol = 0; if (vol > 100) vol = 100;
+                        set_audio("@DEFAULT_AUDIO_SINK@", vol, 1);
+                    }
+                } else if (ev.xbutton.button == 1) {
+                    int rel = ev.xbutton.x - SLIDER_X;
+                    int nv = (rel * 100) / SLIDER_W;
+                    if (nv < 0) nv = 0; if (nv > 100) nv = 100;
+                    if (is_mic) { mic = nv; set_audio("@DEFAULT_AUDIO_SOURCE@", mic, 0); }
+                    else        { vol = nv; set_audio("@DEFAULT_AUDIO_SINK@", vol, 1); }
+                }
+                draw(dpy, win, gc, xd, font, &fg_c, &acc_c, &mut_c, track.pixel, accent.pixel, muted.pixel, vol, vol_m, mic, mic_m, hover_sink);
             }
         } else if (ev.type == MotionNotify) {
-            int rel = ev.xmotion.x - SLIDER_X;
-            int nv = (rel * 100) / SLIDER_W;
-            if (nv < 0) nv = 0;
-            if (nv > 100) nv = 100;
-            if (active_slider && nv != mic) {
-                mic = nv;
-                set_audio("@DEFAULT_AUDIO_SOURCE@", mic, 0);
-                draw(dpy, win, gc, xd, font, &fg_c, &acc_c, &mut_c, track.pixel, accent.pixel, muted.pixel, vol, vol_m, mic, mic_m);
-            } else if (!active_slider && nv != vol) {
-                vol = nv;
-                set_audio("@DEFAULT_AUDIO_SINK@", vol, 1);
-                draw(dpy, win, gc, xd, font, &fg_c, &acc_c, &mut_c, track.pixel, accent.pixel, muted.pixel, vol, vol_m, mic, mic_m);
+            if (ev.xmotion.state & Button1Mask) {
+                int rel = ev.xmotion.x - SLIDER_X;
+                int nv = (rel * 100) / SLIDER_W;
+                if (nv < 0) nv = 0; if (nv > 100) nv = 100;
+                if (active_slider == 1 && nv != mic) {
+                    mic = nv; set_audio("@DEFAULT_AUDIO_SOURCE@", mic, 0);
+                    draw(dpy, win, gc, xd, font, &fg_c, &acc_c, &mut_c, track.pixel, accent.pixel, muted.pixel, vol, vol_m, mic, mic_m, hover_sink);
+                } else if (active_slider == 0 && nv != vol) {
+                    vol = nv; set_audio("@DEFAULT_AUDIO_SINK@", vol, 1);
+                    draw(dpy, win, gc, xd, font, &fg_c, &acc_c, &mut_c, track.pixel, accent.pixel, muted.pixel, vol, vol_m, mic, mic_m, hover_sink);
+                }
+            } else {
+                int idx = (ev.xmotion.y >= SINK_LIST_Y) ? (ev.xmotion.y - SINK_LIST_Y) / ROW_H : -1;
+                if (idx >= sink_count) idx = -1;
+                if (idx != hover_sink) {
+                    hover_sink = idx;
+                    draw(dpy, win, gc, xd, font, &fg_c, &acc_c, &mut_c, track.pixel, accent.pixel, muted.pixel, vol, vol_m, mic, mic_m, hover_sink);
+                }
             }
         } else if (ev.type == KeyPress) {
             KeySym ks = XLookupKeysym(&ev.xkey, 0);

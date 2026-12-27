@@ -1,3 +1,4 @@
+#include <unistd.h>
 #include <dlfcn.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -140,6 +141,7 @@ static void draw(Display *dpy, Window win, GC gc, XftDraw *xd, XftFont *font,
 }
 
 int main(void) {
+    for (int fd = 3; fd < 256; fd++) close(fd);
     if (!nvml_open()) return 1;
 
     Display *dpy = XOpenDisplay(NULL);

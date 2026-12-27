@@ -1,3 +1,4 @@
+#include <unistd.h>
 #include <dirent.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -103,6 +104,7 @@ static void draw(Display *dpy, Window win, XftDraw *xd, XftFont *font,
 }
 
 int main(void) {
+    for (int fd = 3; fd < 256; fd++) close(fd);
     Display *dpy = XOpenDisplay(NULL);
     if (!dpy) return 1;
 

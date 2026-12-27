@@ -1,0 +1,33 @@
+#!/bin/sh
+# Ensure user/npm/nvm bin paths are visible when launched from dwmblocks
+export PATH="$HOME/.local/bin:$HOME/.npm-global/bin:$HOME/bin:$PATH"
+for d in "$HOME"/.nvm/versions/node/*/bin; do
+    [ -d "$d" ] && export PATH="$d:$PATH"
+done
+
+# 1. Antigravity (agy) weekly quota
+if command -v agy >/dev/null 2>&1; then
+    agy_q=$(timeout 3 agy quota 2>/dev/null || timeout 3 agy usage 2>/dev/null || timeout 3 agy status 2>/dev/null)
+    agy_line=$(printf "%s\n" "$agy_q" | grep -iE 'week|quota|%|limit|rem' | head -n 1)
+    echo "Antigravity (wk): ${agy_line:-no CLI quota output}"
+else
+    echo "Antigravity (wk): agy not in PATH"
+fi
+
+# 2. Gemini CLI / custom ai-quota weekly quota
+if [ -x "$HOME/.local/bin/ai-quota" ]; then
+    gem_q=$("$HOME/.local/bin/ai-quota" 2>/dev/null | head -n 1)
+    echo "Gemini (wk):      ${gem_q:-empty}"
+elif command -v gemini >/dev/null 2>&1; then
+    gem_q=$(timeout 3 gemini quota 2>/dev/null || timeout 3 gemini usage 2>/dev/null)
+    gem_line=$(printf "%s\n" "$gem_q" | grep -iE 'week|quota|%|limit|rem' | head -n 1)
+    echo "Gemini (wk):      ${gem_line:-no CLI quota flag}"
+else
+    echo "Gemini (wk):      gemini not in PATH"
+fi
+
+# 3. Local Ollama models (if running)
+if command -v ollama >/dev/null 2>&1 && pgrep -x ollama >/dev/null 2>&1; then
+    models=$(ollama ps 2>/dev/null | awk 'NR>1 {print $1}' | paste -sd ', ' -)
+    echo "Ollama:           ${models:-idle}"
+fi

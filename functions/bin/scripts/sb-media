@@ -1,0 +1,15 @@
+#!/bin/sh
+case "$BLOCK_BUTTON" in
+    1) "$HOME/programs/dwmblocks-async/functions/bin/scripts/toggle-popup" media-popup ;;
+    2) playerctl play-pause 2>/dev/null ;;
+esac
+
+status=$(playerctl status 2>/dev/null)
+case "$status" in
+    Playing) icon="♪" ;;
+    Paused)  icon="⏸" ;;
+    *)       exit 0 ;;
+esac
+
+title=$(playerctl metadata title 2>/dev/null | cut -c1-20)
+[ -n "$title" ] && printf "%s %s\n" "$icon" "$title"
