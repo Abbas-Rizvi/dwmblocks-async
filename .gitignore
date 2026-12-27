@@ -1,3 +1,6 @@
 build/
 .cache/
 compile_commands.json
+
+# Compiled C popup binaries
+functions/bin/*-popup

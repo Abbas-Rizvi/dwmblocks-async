@@ -1,9 +1,9 @@
-#include <unistd.h>
 #include <dlfcn.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/select.h>
+#include <unistd.h>
 #include <X11/Xlib.h>
 #include <X11/keysym.h>
 #include <X11/Xft/Xft.h>
@@ -11,7 +11,6 @@
 #define WIN_W       280
 #define WIN_H       196
 #define BAR_H       22
-#define REFRESH_US  500000
 
 #define COL_BG      "#282a36"
 #define COL_TRACK   "#44475a"
@@ -20,7 +19,6 @@
 #define COL_MUTED   "#6272a4"
 #define FONT_NAME   "Liberation Mono:size=10"
 
-/* Minimal NVML ABI definitions (loaded dynamically via dlopen) */
 typedef int nvmlReturn_t;
 typedef void *nvmlDevice_t;
 typedef struct { unsigned int gpu; unsigned int memory; } nvmlUtilization_t;
@@ -46,8 +44,7 @@ static fn_get_name p_get_name;
 static fn_get_util p_get_util;
 static fn_get_mem p_get_mem;
 static fn_get_temp p_get_temp;
-static fn_get_power p_get_power;
-static fn_get_power p_get_plim;
+static fn_get_power p_get_power, p_get_plim;
 static fn_get_fan p_get_fan;
 static fn_get_clock p_get_clock;
 
@@ -72,10 +69,11 @@ static int nvml_open(void) {
     return 1;
 }
 
-static void draw(Display *dpy, Window win, GC gc, XftDraw *xd, XftFont *font,
+static void draw(Display *dpy, Window win, Pixmap pm, GC gc, XftDraw *xd, XftFont *font,
                  XftColor *fg, XftColor *accent, XftColor *muted,
-                 unsigned long track_px, unsigned long accent_px) {
-    XClearWindow(dpy, win);
+                 unsigned long bg_px, unsigned long track_px, unsigned long accent_px) {
+    XSetForeground(dpy, gc, bg_px);
+    XFillRectangle(dpy, pm, gc, 0, 0, WIN_W, WIN_H);
 
     char name[64] = "NVIDIA GPU";
     nvmlUtilization_t util = {0, 0};
@@ -94,7 +92,6 @@ static void draw(Display *dpy, Window win, GC gc, XftDraw *xd, XftFont *font,
     char buf[128];
     int y = 22;
 
-    /* Strip leading "NVIDIA " for a cleaner header */
     const char *short_name = strncmp(name, "NVIDIA ", 7) == 0 ? name + 7 : name;
     snprintf(buf, sizeof(buf), "%.28s", short_name);
     XftDrawStringUtf8(xd, accent, font, 12, y, (FcChar8 *)buf, strlen(buf));
@@ -108,28 +105,23 @@ static void draw(Display *dpy, Window win, GC gc, XftDraw *xd, XftFont *font,
     XftDrawStringUtf8(xd, muted, font, 12, y, (FcChar8 *)buf, strlen(buf));
     y += 20;
 
-    if (plim > 0)
-        snprintf(buf, sizeof(buf), "Power: %.0f / %.0f W", pwr / 1000.0, plim / 1000.0);
-    else
-        snprintf(buf, sizeof(buf), "Power: %.0f W", pwr / 1000.0);
+    if (plim > 0) snprintf(buf, sizeof(buf), "Power: %.0f / %.0f W", pwr / 1000.0, plim / 1000.0);
+    else          snprintf(buf, sizeof(buf), "Power: %.0f W", pwr / 1000.0);
     XftDrawStringUtf8(xd, fg, font, 12, y, (FcChar8 *)buf, strlen(buf));
     y += 26;
 
-    double used_g = mem.used / 1073741824.0;
-    double tot_g  = mem.total / 1073741824.0;
-    snprintf(buf, sizeof(buf), "VRAM:  %.1f / %.1f GiB", used_g, tot_g);
+    snprintf(buf, sizeof(buf), "VRAM:  %.1f / %.1f GiB", mem.used / 1073741824.0, mem.total / 1073741824.0);
     XftDrawStringUtf8(xd, accent, font, 12, y, (FcChar8 *)buf, strlen(buf));
     y += 10;
 
-    /* VRAM usage bar */
     int bar_w = WIN_W - 24;
     XSetForeground(dpy, gc, track_px);
-    XFillRectangle(dpy, win, gc, 12, y, bar_w, 12);
+    XFillRectangle(dpy, pm, gc, 12, y, bar_w, 12);
     if (mem.total > 0) {
         int fill_w = (int)((double)mem.used / (double)mem.total * bar_w);
         if (fill_w > 0) {
             XSetForeground(dpy, gc, accent_px);
-            XFillRectangle(dpy, win, gc, 12, y, fill_w, 12);
+            XFillRectangle(dpy, pm, gc, 12, y, fill_w, 12);
         }
     }
     y += 30;
@@ -137,6 +129,7 @@ static void draw(Display *dpy, Window win, GC gc, XftDraw *xd, XftFont *font,
     snprintf(buf, sizeof(buf), "Mem Ctrl: %u%%", util.memory);
     XftDrawStringUtf8(xd, muted, font, 12, y, (FcChar8 *)buf, strlen(buf));
 
+    XCopyArea(dpy, pm, win, gc, 0, 0, WIN_W, WIN_H, 0, 0);
     XFlush(dpy);
 }
 
@@ -145,10 +138,7 @@ int main(void) {
     if (!nvml_open()) return 1;
 
     Display *dpy = XOpenDisplay(NULL);
-    if (!dpy) {
-        if (p_shutdown) p_shutdown();
-        return 1;
-    }
+    if (!dpy) { if (p_shutdown) p_shutdown(); return 1; }
 
     int scr = DefaultScreen(dpy);
     Window root = RootWindow(dpy, scr);
@@ -183,15 +173,16 @@ int main(void) {
     XMapRaised(dpy, win);
     XSetInputFocus(dpy, win, RevertToPointerRoot, CurrentTime);
 
+    Pixmap pm = XCreatePixmap(dpy, win, WIN_W, WIN_H, DefaultDepth(dpy, scr));
     GC gc = XCreateGC(dpy, win, 0, NULL);
     XftFont *font = XftFontOpenName(dpy, scr, FONT_NAME);
-    XftDraw *xd = XftDrawCreate(dpy, win, vis, cmap);
+    XftDraw *xd = XftDrawCreate(dpy, pm, vis, cmap);
     XftColor fg_c, acc_c, mut_c;
     XftColorAllocName(dpy, vis, cmap, COL_FG, &fg_c);
     XftColorAllocName(dpy, vis, cmap, COL_ACCENT, &acc_c);
     XftColorAllocName(dpy, vis, cmap, COL_MUTED, &mut_c);
 
-    draw(dpy, win, gc, xd, font, &fg_c, &acc_c, &mut_c, track.pixel, accent.pixel);
+    draw(dpy, win, pm, gc, xd, font, &fg_c, &acc_c, &mut_c, bg.pixel, track.pixel, accent.pixel);
 
     int xfd = ConnectionNumber(dpy);
     int running = 1;
@@ -199,16 +190,16 @@ int main(void) {
         fd_set fds;
         FD_ZERO(&fds);
         FD_SET(xfd, &fds);
-        struct timeval tv = { .tv_sec = 0, .tv_usec = REFRESH_US };
+        struct timeval tv = { .tv_sec = 1, .tv_usec = 0 };
         int ret = select(xfd + 1, &fds, NULL, NULL, &tv);
         if (ret == 0) {
-            draw(dpy, win, gc, xd, font, &fg_c, &acc_c, &mut_c, track.pixel, accent.pixel);
+            draw(dpy, win, pm, gc, xd, font, &fg_c, &acc_c, &mut_c, bg.pixel, track.pixel, accent.pixel);
         } else if (ret > 0) {
             while (XPending(dpy)) {
                 XEvent ev;
                 XNextEvent(dpy, &ev);
                 if (ev.type == Expose) {
-                    draw(dpy, win, gc, xd, font, &fg_c, &acc_c, &mut_c, track.pixel, accent.pixel);
+                    draw(dpy, win, pm, gc, xd, font, &fg_c, &acc_c, &mut_c, bg.pixel, track.pixel, accent.pixel);
                 } else if (ev.type == ButtonPress) {
                     running = 0;
                 } else if (ev.type == KeyPress) {
@@ -222,6 +213,7 @@ int main(void) {
     XftDrawDestroy(xd);
     XftFontClose(dpy, font);
     XFreeGC(dpy, gc);
+    XFreePixmap(dpy, pm);
     XDestroyWindow(dpy, win);
     XCloseDisplay(dpy);
     if (p_shutdown) p_shutdown();
