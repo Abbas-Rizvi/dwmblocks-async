@@ -7,3 +7,4 @@ functions/bin/*-popup
 
 # Compiled C popup binaries
 functions/bin/*-popup
+backup_*/

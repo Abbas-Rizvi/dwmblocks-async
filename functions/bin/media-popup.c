@@ -1,249 +1,384 @@
+#define _GNU_SOURCE
+#include <X11/Xlib.h>
+#include <X11/Xutil.h>
+#include <X11/Xft/Xft.h>
+#include <poll.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <stdint.h>
 #include <string.h>
-#include <sys/select.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
-#include <X11/Xlib.h>
-#include <X11/keysym.h>
-#include <X11/Xft/Xft.h>
 
-#define WIN_W       220
-#define WIN_H       210
-#define BAR_H       22
+#define W 370
+#define H 185
+#define ART_SZ 84
+#define BAR_CHARS 28
+#define MAX_COLS 34
+#define TITLE_LINES 3
 
-#define COL_BG      "#282a36"
-#define COL_CARD    "#44475a"
-#define COL_ACCENT  "#bd93f9"
-#define COL_FG      "#f8f8f2"
-#define COL_MUTED   "#6272a4"
-#define FONT_SM     "Liberation Mono:size=9"
-#define FONT_MD     "Liberation Mono:size=10"
+// Dracula Palette
+#define COL_BG     0x1e1f29
+#define COL_BORDER 0xbd93f9
+#define COL_GRID   0x383a59
+#define COL_DITH1  0x44475a
+#define COL_DITH2  0xbd93f9
+#define COL_DITH3  0xf8f8f2
+#define COL_ACCENT "#bd93f9"
+#define COL_FG     "#f8f8f2"
+#define COL_MUTED  "#6272a4"
+#define COL_CYAN   "#8be9fd"
 
-static void draw_play(Display *dpy, Drawable d, GC gc, int cx, int cy, int r) {
-    XPoint pts[3] = {
-        { (short)(cx - r + 2), (short)(cy - r) },
-        { (short)(cx - r + 2), (short)(cy + r) },
-        { (short)(cx + r + 2), (short)(cy) }
-    };
-    XFillPolygon(dpy, d, gc, pts, 3, Convex, CoordModeOrigin);
+static const int bayer4[4][4] = {
+    {  0,  8,  2, 10 },
+    { 12,  4, 14,  6 },
+    {  3, 11,  1,  9 },
+    { 15,  7, 13,  5 }
+};
+
+static long long now_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (long long)ts.tv_sec * 1000LL + ts.tv_nsec / 1000000LL;
 }
 
-static void draw_pause(Display *dpy, Drawable d, GC gc, int cx, int cy, int r) {
-    int w = r / 2;
-    if (w < 3) w = 3;
-    XFillRectangle(dpy, d, gc, cx - w - w / 2, cy - r, w, r * 2);
-    XFillRectangle(dpy, d, gc, cx + w - w / 2, cy - r, w, r * 2);
+static void format_time(double sec, char *out, size_t sz) {
+    if (sec < 0) sec = 0;
+    int s = (int)sec;
+    snprintf(out, sz, "%02d:%02d", s / 60, s % 60);
 }
 
-static void draw_prev(Display *dpy, Drawable d, GC gc, int cx, int cy, int r) {
-    XFillRectangle(dpy, d, gc, cx - r, cy - r, 3, r * 2);
-    XPoint pts[3] = {
-        { (short)(cx - r + 4), (short)(cy) },
-        { (short)(cx + r),     (short)(cy - r) },
-        { (short)(cx + r),     (short)(cy + r) }
-    };
-    XFillPolygon(dpy, d, gc, pts, 3, Convex, CoordModeOrigin);
-}
-
-static void draw_next(Display *dpy, Drawable d, GC gc, int cx, int cy, int r) {
-    XPoint pts[3] = {
-        { (short)(cx - r),     (short)(cy - r) },
-        { (short)(cx - r),     (short)(cy + r) },
-        { (short)(cx + r - 4), (short)(cy) }
-    };
-    XFillPolygon(dpy, d, gc, pts, 3, Convex, CoordModeOrigin);
-    XFillRectangle(dpy, d, gc, cx + r - 3, cy - r, 3, r * 2);
-}
-
-static void fetch_media(char *status, size_t ssz, char *title, size_t tsz,
-                        char *artist, size_t asz, double *pos, double *len) {
-    status[0] = title[0] = artist[0] = '\0';
-    *pos = 0.0; *len = 0.0;
-
-    /* Single fork fetches all 5 fields separated by ASCII Unit Separator (0x1f) */
-    FILE *p = popen("playerctl metadata --format '{{status}}\x1f{{title}}\x1f{{artist}}\x1f{{position}}\x1f{{mpris:length}}' 2>/dev/null", "r");
-    if (!p) return;
-    char line[512] = "";
-    if (fgets(line, sizeof(line), p)) {
-        line[strcspn(line, "\n")] = '\0';
-        char *f1 = line;
-        char *f2 = strchr(f1, '\x1f'); if (f2) *f2++ = '\0';
-        char *f3 = f2 ? strchr(f2, '\x1f') : NULL; if (f3) *f3++ = '\0';
-        char *f4 = f3 ? strchr(f3, '\x1f') : NULL; if (f4) *f4++ = '\0';
-        char *f5 = f4 ? strchr(f4, '\x1f') : NULL; if (f5) *f5++ = '\0';
-
-        if (f1) snprintf(status, ssz, "%s", f1);
-        if (f2) snprintf(title,  tsz, "%s", f2);
-        if (f3) snprintf(artist, asz, "%s", f3);
-        if (f4) *pos = atof(f4);
-        if (f5) *len = atof(f5);
+static int utf8_strlen(const char *s) {
+    int n = 0;
+    while (*s) {
+        if ((*s & 0xC0) != 0x80) n++;
+        s++;
     }
-    pclose(p);
+    return n;
 }
 
-static void draw(Display *dpy, Window win, Pixmap pm, GC gc, XftDraw *xd,
-                 XftFont *fsm, XftFont *fmd,
-                 XftColor *fg, XftColor *accent, XftColor *muted,
-                 unsigned long bg_px, unsigned long card_px, unsigned long accent_px, unsigned long fg_px) {
-    XSetForeground(dpy, gc, bg_px);
-    XFillRectangle(dpy, pm, gc, 0, 0, WIN_W, WIN_H);
+static const char *utf8_advance(const char *s, int chars) {
+    while (*s && chars > 0) {
+        s++;
+        while (*s && (*s & 0xC0) == 0x80) s++;
+        chars--;
+    }
+    return s;
+}
 
-    char status[32], title[128], artist[128];
-    double pos = 0.0, len = 0.0;
-    fetch_media(status, sizeof(status), title, sizeof(title), artist, sizeof(artist), &pos, &len);
+static void draw_wrapped_or_scrolling_title(XftDraw *draw, XftColor *col, XftFont *font,
+                                            int x, int y, int line_h, const char *title, int scroll_pos) {
+    int total_chars = utf8_strlen(title);
+    if (total_chars <= MAX_COLS * TITLE_LINES) {
+        const char *p = title;
+        for (int line = 0; line < TITLE_LINES && *p; line++) {
+            while (*p == ' ') p++;
+            if (!*p) break;
+            const char *end = utf8_advance(p, MAX_COLS);
+            if (*end != '\0') {
+                const char *sp = end;
+                while (sp > p && *sp != ' ') sp--;
+                if (sp > p) end = sp;
+            }
+            XftDrawStringUtf8(draw, col, font, x, y + line * line_h, (const FcChar8 *)p, (int)(end - p));
+            p = end;
+        }
+        return;
+    }
 
-    int playing = (!strcmp(status, "Playing"));
-    if (title[0] == '\0') strcpy(title, "Nothing Playing");
+    char padded[512];
+    snprintf(padded, sizeof(padded), "%s   //   %s", title, title);
+    int wrap_len = total_chars + 8;
+    const char *p = utf8_advance(padded, scroll_pos % wrap_len);
+    for (int line = 0; line < TITLE_LINES && *p; line++) {
+        const char *end = utf8_advance(p, MAX_COLS);
+        XftDrawStringUtf8(draw, col, font, x, y + line * line_h, (const FcChar8 *)p, (int)(end - p));
+        p = end;
+    }
+}
 
-    const char *hdr = playing ? "PLAYING" : "PAUSED";
-    XftDrawStringUtf8(xd, playing ? accent : muted, fsm, 14, 20, (FcChar8 *)hdr, strlen(hdr));
+static void draw_scrolling_line(XftDraw *draw, XftColor *col, XftFont *font,
+                                int x, int y, const char *text, int scroll_pos) {
+    int total_chars = utf8_strlen(text);
+    if (total_chars <= MAX_COLS) {
+        XftDrawStringUtf8(draw, col, font, x, y, (const FcChar8 *)text, strlen(text));
+        return;
+    }
+    char padded[512];
+    snprintf(padded, sizeof(padded), "%s   //   %s", text, text);
+    int wrap_len = total_chars + 8;
+    const char *p = utf8_advance(padded, scroll_pos % wrap_len);
+    const char *end = utf8_advance(p, MAX_COLS);
+    XftDrawStringUtf8(draw, col, font, x, y, (const FcChar8 *)p, (int)(end - p));
+}
 
-    int tile_x = 68, tile_y = 30, tile_s = 84;
-    XSetForeground(dpy, gc, card_px);
-    XFillRectangle(dpy, pm, gc, tile_x, tile_y, tile_s, tile_s);
-    XSetForeground(dpy, gc, accent_px);
-    XDrawRectangle(dpy, pm, gc, tile_x, tile_y, tile_s, tile_s);
+static void clear_art_placeholder(Display *dpy, Pixmap art_pix, GC gc) {
+    XSetForeground(dpy, gc, COL_BG);
+    XFillRectangle(dpy, art_pix, gc, 0, 0, ART_SZ, ART_SZ);
+    XSetForeground(dpy, gc, COL_GRID);
+    XDrawLine(dpy, art_pix, gc, 0, 0, ART_SZ - 1, ART_SZ - 1);
+    XDrawLine(dpy, art_pix, gc, ART_SZ - 1, 0, 0, ART_SZ - 1);
+}
 
-    XSetForeground(dpy, gc, fg_px);
-    if (playing) draw_pause(dpy, pm, gc, tile_x + tile_s / 2, tile_y + tile_s / 2, 16);
-    else         draw_play(dpy, pm, gc, tile_x + tile_s / 2, tile_y + tile_s / 2, 16);
+static pid_t spawn_art_fetch(const char *art_url) {
+    if (!art_url || !art_url[0]) return -1;
+    unlink("/tmp/dwm-art.ready");
+    pid_t pid = fork();
+    if (pid == 0) {
+        setenv("ART_URL", art_url, 1);
+        int rc = 1;
+        if (strncmp(art_url, "file://", 7) == 0) {
+            setenv("ART_PATH", art_url + 7, 1);
+            rc = system("magick \"$ART_PATH\" -resize 84x84^ -gravity center -extent 84x84 "
+                        "-colorspace Gray -depth 8 gray:/tmp/dwm-art.gray 2>/dev/null");
+        } else if (strncmp(art_url, "http", 4) == 0) {
+            rc = system("curl -sL --max-time 3 \"$ART_URL\" -o /tmp/dwm-art.img && "
+                        "magick /tmp/dwm-art.img -resize 84x84^ -gravity center -extent 84x84 "
+                        "-colorspace Gray -depth 8 gray:/tmp/dwm-art.gray 2>/dev/null");
+        }
+        if (rc == 0) rename("/tmp/dwm-art.gray", "/tmp/dwm-art.ready");
+        _exit(0);
+    }
+    return pid;
+}
 
-    char buf[128];
-    snprintf(buf, sizeof(buf), "%.22s", title);
-    XftDrawStringUtf8(xd, fg, fmd, 14, 136, (FcChar8 *)buf, strlen(buf));
+static int load_ready_art(Display *dpy, int scr, Pixmap art_pix, GC gc) {
+    FILE *fp = fopen("/tmp/dwm-art.ready", "rb");
+    if (!fp) return 0;
+    uint8_t gray[ART_SZ * ART_SZ];
+    size_t n = fread(gray, 1, sizeof(gray), fp);
+    fclose(fp);
+    unlink("/tmp/dwm-art.ready");
+    if (n != sizeof(gray)) return 0;
 
-    snprintf(buf, sizeof(buf), "%.24s", artist[0] ? artist : "-");
-    XftDrawStringUtf8(xd, muted, fsm, 14, 153, (FcChar8 *)buf, strlen(buf));
+    uint32_t *pixels = malloc(ART_SZ * ART_SZ * sizeof(uint32_t));
+    if (!pixels) return 0;
 
-    int bar_x = 14, bar_y = 164, bar_w = WIN_W - 28;
-    XSetForeground(dpy, gc, card_px);
-    XFillRectangle(dpy, pm, gc, bar_x, bar_y, bar_w, 4);
-    if (len > 0 && pos >= 0) {
-        int fill = (int)((pos / len) * bar_w);
-        if (fill > bar_w) fill = bar_w;
-        if (fill > 0) {
-            XSetForeground(dpy, gc, accent_px);
-            XFillRectangle(dpy, pm, gc, bar_x, bar_y, fill, 4);
+    const uint32_t pal[4] = { COL_BG, COL_DITH1, COL_DITH2, COL_DITH3 };
+    for (int y = 0; y < ART_SZ; y++) {
+        for (int x = 0; x < ART_SZ; x++) {
+            int val = gray[y * ART_SZ + x];
+            int thresh = (bayer4[y & 3][x & 3] * 16) - 120;
+            int idx = (val + thresh / 3) / 64;
+            if (idx < 0) idx = 0;
+            if (idx > 3) idx = 3;
+            pixels[y * ART_SZ + x] = pal[idx];
         }
     }
 
-    XSetForeground(dpy, gc, accent_px);
-    draw_prev(dpy, pm, gc, 42, 189, 7);
-    draw_next(dpy, pm, gc, 178, 189, 7);
+    XImage *img = XCreateImage(dpy, DefaultVisual(dpy, scr), DefaultDepth(dpy, scr),
+                               ZPixmap, 0, (char *)pixels, ART_SZ, ART_SZ, 32, 0);
+    if (img) {
+        XPutImage(dpy, art_pix, gc, img, 0, 0, 0, 0, ART_SZ, ART_SZ);
+        XDestroyImage(img);
+    } else {
+        free(pixels);
+    }
+    return 1;
+}
 
-    XSetForeground(dpy, gc, fg_px);
-    if (playing) draw_pause(dpy, pm, gc, 110, 189, 7);
-    else         draw_play(dpy, pm, gc, 110, 189, 7);
+static void fetch_metadata(char *status, char *title, char *artist, char *art_url,
+                           double *pos_sec, double *len_sec) {
+    FILE *fp = popen("playerctl metadata --format "
+                     "'{{status}}\t{{position}}\t{{mpris:length}}\t{{mpris:artUrl}}\t{{title}}\t{{artist}}' 2>/dev/null", "r");
+    if (!fp) return;
+    char line[1024] = "";
+    if (!fgets(line, sizeof(line), fp)) {
+        pclose(fp);
+        strcpy(status, "STOPPED");
+        strcpy(title, "No Track");
+        artist[0] = '\0';
+        art_url[0] = '\0';
+        *pos_sec = 0.0;
+        *len_sec = 0.0;
+        return;
+    }
+    pclose(fp);
+    line[strcspn(line, "\r\n")] = 0;
 
-    XCopyArea(dpy, pm, win, gc, 0, 0, WIN_W, WIN_H, 0, 0);
-    XFlush(dpy);
+    char *fields[6] = {0};
+    char *p = line;
+    for (int i = 0; i < 6; i++) {
+        fields[i] = p;
+        char *tab = strchr(p, '\t');
+        if (tab) { *tab = '\0'; p = tab + 1; }
+        else break;
+    }
+
+    snprintf(status,  32,  "%s", (fields[0] && fields[0][0]) ? fields[0] : "STOPPED");
+    *pos_sec = (fields[1] && fields[1][0]) ? atof(fields[1]) / 1000000.0 : 0.0;
+    *len_sec = (fields[2] && fields[2][0]) ? atof(fields[2]) / 1000000.0 : 0.0;
+    snprintf(art_url, 512, "%s", fields[3] ? fields[3] : "");
+    snprintf(title,   256, "%s", (fields[4] && fields[4][0]) ? fields[4] : "No Track");
+    snprintf(artist,  256, "%s", fields[5] ? fields[5] : "");
 }
 
 int main(void) {
-    for (int fd = 3; fd < 256; fd++) close(fd);
+    signal(SIGCHLD, SIG_IGN);
 
     Display *dpy = XOpenDisplay(NULL);
     if (!dpy) return 1;
-
     int scr = DefaultScreen(dpy);
-    Window root = RootWindow(dpy, scr);
-    Visual *vis = DefaultVisual(dpy, scr);
-    Colormap cmap = DefaultColormap(dpy, scr);
-
-    Window r_ret, c_ret;
-    int rx = 0, ry = 0, wx, wy;
-    unsigned int mask;
-    XQueryPointer(dpy, root, &r_ret, &c_ret, &rx, &ry, &wx, &wy, &mask);
-
     int sw = DisplayWidth(dpy, scr);
-    int x = rx - WIN_W / 2;
-    if (x < 4) x = 4;
-    if (x + WIN_W > sw - 4) x = sw - WIN_W - 4;
 
-    XColor bg, card, accent, fg_x;
-    XParseColor(dpy, cmap, COL_BG, &bg);         XAllocColor(dpy, cmap, &bg);
-    XParseColor(dpy, cmap, COL_CARD, &card);     XAllocColor(dpy, cmap, &card);
-    XParseColor(dpy, cmap, COL_ACCENT, &accent); XAllocColor(dpy, cmap, &accent);
-    XParseColor(dpy, cmap, COL_FG, &fg_x);       XAllocColor(dpy, cmap, &fg_x);
+    Window root_ret, child_ret;
+    int rx = 0, ry = 0, wx = 0, wy = 0;
+    unsigned int mask = 0;
+    XQueryPointer(dpy, RootWindow(dpy, scr), &root_ret, &child_ret, &rx, &ry, &wx, &wy, &mask);
+    int px = rx - W / 2;
+    if (px < 4) px = 4;
+    if (px + W > sw - 4) px = sw - W - 4;
 
-    XSetWindowAttributes swa = {0};
-    swa.override_redirect = True;
-    swa.background_pixel = bg.pixel;
-    swa.border_pixel = accent.pixel;
-    swa.event_mask = ExposureMask | ButtonPressMask | KeyPressMask;
-
-    Window win = XCreateWindow(dpy, root, x, BAR_H, WIN_W, WIN_H, 1,
-                               DefaultDepth(dpy, scr), InputOutput, vis,
-                               CWOverrideRedirect | CWBackPixel | CWBorderPixel | CWEventMask,
-                               &swa);
+    Window win = XCreateSimpleWindow(dpy, RootWindow(dpy, scr), px, 26, W, H, 1, COL_BORDER, COL_BG);
+    XSetWindowAttributes swa = { .override_redirect = True };
+    XChangeWindowAttributes(dpy, win, CWOverrideRedirect, &swa);
+    XSelectInput(dpy, win, ExposureMask | ButtonPressMask | KeyPressMask);
     XMapRaised(dpy, win);
-    XSetInputFocus(dpy, win, RevertToPointerRoot, CurrentTime);
 
-    Pixmap pm = XCreatePixmap(dpy, win, WIN_W, WIN_H, DefaultDepth(dpy, scr));
-    GC gc = XCreateGC(dpy, win, 0, NULL);
-    XftFont *fsm = XftFontOpenName(dpy, scr, FONT_SM);
-    XftFont *fmd = XftFontOpenName(dpy, scr, FONT_MD);
-    XftDraw *xd = XftDrawCreate(dpy, pm, vis, cmap);
-    XftColor fg_c, acc_c, mut_c;
-    XftColorAllocName(dpy, vis, cmap, COL_FG, &fg_c);
-    XftColorAllocName(dpy, vis, cmap, COL_ACCENT, &acc_c);
-    XftColorAllocName(dpy, vis, cmap, COL_MUTED, &mut_c);
+    Pixmap buf = XCreatePixmap(dpy, win, W, H, DefaultDepth(dpy, scr));
+    Pixmap art_pix = XCreatePixmap(dpy, win, ART_SZ, ART_SZ, DefaultDepth(dpy, scr));
+    GC gc = XCreateGC(dpy, buf, 0, NULL);
+    clear_art_placeholder(dpy, art_pix, gc);
 
-    draw(dpy, win, pm, gc, xd, fsm, fmd, &fg_c, &acc_c, &mut_c, bg.pixel, card.pixel, accent.pixel, fg_x.pixel);
+    XftDraw *draw = XftDrawCreate(dpy, buf, DefaultVisual(dpy, scr), DefaultColormap(dpy, scr));
+    XftFont *font = XftFontOpenName(dpy, scr, "Terminus:pixelsize=14:antialias=false");
 
-    int xfd = ConnectionNumber(dpy);
-    int running = 1;
-    while (running) {
-        fd_set fds;
-        FD_ZERO(&fds);
-        FD_SET(xfd, &fds);
-        struct timeval tv = { .tv_sec = 1, .tv_usec = 0 };
-        int ret = select(xfd + 1, &fds, NULL, NULL, &tv);
-        if (ret == 0) {
-            draw(dpy, win, pm, gc, xd, fsm, fmd, &fg_c, &acc_c, &mut_c, bg.pixel, card.pixel, accent.pixel, fg_x.pixel);
-        } else if (ret > 0) {
+    XftColor c_fg, c_acc, c_mut, c_cyn;
+    XftColorAllocName(dpy, DefaultVisual(dpy, scr), DefaultColormap(dpy, scr), COL_FG, &c_fg);
+    XftColorAllocName(dpy, DefaultVisual(dpy, scr), DefaultColormap(dpy, scr), COL_ACCENT, &c_acc);
+    XftColorAllocName(dpy, DefaultVisual(dpy, scr), DefaultColormap(dpy, scr), COL_MUTED, &c_mut);
+    XftColorAllocName(dpy, DefaultVisual(dpy, scr), DefaultColormap(dpy, scr), COL_CYAN, &c_cyn);
+
+    char title[256] = "No Track", artist[256] = "", status[32] = "STOPPED";
+    char art_url[512] = "", last_art_url[512] = "__init__";
+    double pos_sec = 0.0, len_sec = 0.0;
+    int scroll_pos = 0, dirty = 1, art_pending = 0;
+
+    long long last_meta = 0, last_scroll = now_ms(), last_sec_tick = now_ms();
+    struct pollfd pfd = { .fd = ConnectionNumber(dpy), .events = POLLIN };
+
+    while (1) {
+        long long t = now_ms();
+
+        if (t - last_meta >= 2000) {
+            fetch_metadata(status, title, artist, art_url, &pos_sec, &len_sec);
+            last_meta = t;
+            last_sec_tick = t;
+            if (strcmp(art_url, last_art_url) != 0) {
+                strncpy(last_art_url, art_url, sizeof(last_art_url) - 1);
+                clear_art_placeholder(dpy, art_pix, gc);
+                if (spawn_art_fetch(art_url) > 0) art_pending = 1;
+                scroll_pos = 0;
+            }
+            dirty = 1;
+        }
+
+        if (art_pending && load_ready_art(dpy, scr, art_pix, gc)) {
+            art_pending = 0;
+            dirty = 1;
+        }
+
+        int playing = (strcmp(status, "Playing") == 0);
+        if (playing && t - last_sec_tick >= 1000) {
+            pos_sec += 1.0;
+            if (len_sec > 0.0 && pos_sec > len_sec) pos_sec = len_sec;
+            last_sec_tick = t;
+            dirty = 1;
+        }
+
+        int needs_scroll = (utf8_strlen(title) > MAX_COLS * TITLE_LINES) || (utf8_strlen(artist) > MAX_COLS);
+        if (needs_scroll && t - last_scroll >= 180) {
+            scroll_pos++;
+            last_scroll = t;
+            dirty = 1;
+        }
+
+        if (dirty) {
+            XSetForeground(dpy, gc, COL_BG);
+            XFillRectangle(dpy, buf, gc, 0, 0, W, H);
+
+            char st_upper[32];
+            snprintf(st_upper, sizeof(st_upper), "%s", status);
+            for (int i = 0; st_upper[i]; i++)
+                if (st_upper[i] >= 'a' && st_upper[i] <= 'z') st_upper[i] -= 32;
+            XftDrawStringUtf8(draw, &c_acc, font, 12, 20, (FcChar8 *)st_upper, strlen(st_upper));
+
+            XCopyArea(dpy, art_pix, buf, gc, 0, 0, ART_SZ, ART_SZ, 12, 32);
+            XSetForeground(dpy, gc, COL_BORDER);
+            XDrawRectangle(dpy, buf, gc, 12, 32, ART_SZ, ART_SZ);
+
+            int rx_col = 108;
+            draw_wrapped_or_scrolling_title(draw, &c_fg, font, rx_col, 46, 18, title, scroll_pos);
+            draw_scrolling_line(draw, &c_mut, font, rx_col, 108, artist[0] ? artist : "-", scroll_pos);
+
+            char t_pos[16], t_len[16], bar_str[64];
+            format_time(pos_sec, t_pos, sizeof(t_pos));
+            format_time(len_sec, t_len, sizeof(t_len));
+            int filled = (len_sec > 0.0) ? (int)((pos_sec / len_sec) * BAR_CHARS) : 0;
+            if (filled < 0) filled = 0;
+            if (filled > BAR_CHARS) filled = BAR_CHARS;
+
+            char bar_fill[BAR_CHARS + 1], bar_rem[BAR_CHARS + 1];
+            memset(bar_fill, '=', filled); bar_fill[filled] = '\0';
+            memset(bar_rem, '-', BAR_CHARS - filled); bar_rem[BAR_CHARS - filled] = '\0';
+
+            snprintf(bar_str, sizeof(bar_str), "%s [", t_pos);
+            XftDrawStringUtf8(draw, &c_fg,  font, 12, 144, (FcChar8 *)bar_str, strlen(bar_str));
+            XftDrawStringUtf8(draw, &c_cyn, font, 12 + 7 * 7, 144, (FcChar8 *)bar_fill, filled);
+            XftDrawStringUtf8(draw, &c_mut, font, 12 + (7 + filled) * 7, 144, (FcChar8 *)bar_rem, BAR_CHARS - filled);
+            snprintf(bar_str, sizeof(bar_str), "] %s", t_len);
+            XftDrawStringUtf8(draw, &c_fg,  font, 12 + (7 + BAR_CHARS) * 7, 144, (FcChar8 *)bar_str, strlen(bar_str));
+
+            const char *play_lbl = playing ? "[ || ]" : "[ |> ]";
+            XftDrawStringUtf8(draw, &c_acc, font, 68,  170, (FcChar8 *)"[ |<< ]", 7);
+            XftDrawStringUtf8(draw, &c_fg,  font, 164, 170, (FcChar8 *)play_lbl, strlen(play_lbl));
+            XftDrawStringUtf8(draw, &c_acc, font, 254, 170, (FcChar8 *)"[ >>| ]", 7);
+
+            XCopyArea(dpy, buf, win, gc, 0, 0, W, H, 0, 0);
+            XFlush(dpy);
+            dirty = 0;
+        }
+
+        int timeout = (needs_scroll || art_pending) ? 150 : 1000;
+        if (poll(&pfd, 1, timeout) > 0) {
             while (XPending(dpy)) {
                 XEvent ev;
                 XNextEvent(dpy, &ev);
-                if (ev.type == Expose) {
-                    draw(dpy, win, pm, gc, xd, fsm, fmd, &fg_c, &acc_c, &mut_c, bg.pixel, card.pixel, accent.pixel, fg_x.pixel);
-                } else if (ev.type == ButtonPress) {
-                    if (ev.xbutton.button == 3) {
-                        running = 0;
-                    } else if (ev.xbutton.button == 1) {
-                        int bx = ev.xbutton.x, by = ev.xbutton.y;
-                        if (by >= 30 && by <= 114 && bx >= 68 && bx <= 152) {
-                            if (system("(playerctl play-pause && pkill -RTMIN+7 dwmblocks) >/dev/null 2>&1 &") == -1) {}
-                        } else if (by >= 172) {
-                            if (bx < 73) {
-                                if (system("(playerctl previous && pkill -RTMIN+7 dwmblocks) >/dev/null 2>&1 &") == -1) {}
-                            } else if (bx < 147) {
-                                if (system("(playerctl play-pause && pkill -RTMIN+7 dwmblocks) >/dev/null 2>&1 &") == -1) {}
-                            } else {
-                                if (system("(playerctl next && pkill -RTMIN+7 dwmblocks) >/dev/null 2>&1 &") == -1) {}
-                            }
+                if (ev.type == Expose) dirty = 1;
+                else if (ev.type == KeyPress) goto done;
+                else if (ev.type == ButtonPress) {
+                    int x = ev.xbutton.x, y = ev.xbutton.y;
+                    if (y >= 132 && y <= 152 && len_sec > 0.0) {
+                        int bx1 = 60, bx2 = W - 60;
+                        if (x >= bx1 && x <= bx2) {
+                            double target = ((double)(x - bx1) / (double)(bx2 - bx1)) * len_sec;
+                            char cmd[64];
+                            snprintf(cmd, sizeof(cmd), "playerctl position %.1f &", target);
+                            system(cmd);
+                            pos_sec = target;
+                            last_meta = now_ms() - 1800;
+                            dirty = 1;
                         }
-                        usleep(60000);
-                        draw(dpy, win, pm, gc, xd, fsm, fmd, &fg_c, &acc_c, &mut_c, bg.pixel, card.pixel, accent.pixel, fg_x.pixel);
-                    }
-                } else if (ev.type == KeyPress) {
-                    KeySym ks = XLookupKeysym(&ev.xkey, 0);
-                    if (ks == XK_Escape || ks == XK_q) running = 0;
-                    else if (ks == XK_space) {
-                        if (system("(playerctl play-pause && pkill -RTMIN+7 dwmblocks) >/dev/null 2>&1 &") == -1) {}
-                        usleep(60000);
-                        draw(dpy, win, pm, gc, xd, fsm, fmd, &fg_c, &acc_c, &mut_c, bg.pixel, card.pixel, accent.pixel, fg_x.pixel);
+                    } else if (y > 155) {
+                        if (x < W / 3) system("playerctl previous &");
+                        else if (x < 2 * W / 3) system("playerctl play-pause &");
+                        else system("playerctl next &");
+                        last_meta = now_ms() - 1850;
+                    } else {
+                        goto done;
                     }
                 }
             }
         }
     }
 
-    XftDrawDestroy(xd);
-    XftFontClose(dpy, fsm); XftFontClose(dpy, fmd);
-    XFreeGC(dpy, gc);
-    XFreePixmap(dpy, pm);
-    XDestroyWindow(dpy, win);
+done:
+    XftDrawDestroy(draw);
+    XFreePixmap(dpy, art_pix);
+    XFreePixmap(dpy, buf);
     XCloseDisplay(dpy);
     return 0;
 }
