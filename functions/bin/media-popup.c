@@ -69,35 +69,72 @@ static const char *utf8_advance(const char *s, int chars) {
     return s;
 }
 
-static void draw_wrapped_or_scrolling_title(XftDraw *draw, XftColor *col, XftFont *font,
-                                            int x, int y, int line_h, const char *title, int scroll_pos) {
-    int total_chars = utf8_strlen(title);
-    if (total_chars <= MAX_COLS * TITLE_LINES) {
-        const char *p = title;
-        for (int line = 0; line < TITLE_LINES && *p; line++) {
-            while (*p == ' ') p++;
-            if (!*p) break;
-            const char *end = utf8_advance(p, MAX_COLS);
-            if (*end != '\0') {
-                const char *sp = end;
-                while (sp > p && *sp != ' ') sp--;
-                if (sp > p) end = sp;
-            }
-            XftDrawStringUtf8(draw, col, font, x, y + line * line_h, (const FcChar8 *)p, (int)(end - p));
-            p = end;
-        }
-        return;
-    }
+static int is_open_bracket(char c) {
+    return (c == '(' || c == '[' || c == '{');
+}
 
-    char padded[512];
-    snprintf(padded, sizeof(padded), "%s   //   %s", title, title);
-    int wrap_len = total_chars + 8;
-    const char *p = utf8_advance(padded, scroll_pos % wrap_len);
-    for (int line = 0; line < TITLE_LINES && *p; line++) {
-        const char *end = utf8_advance(p, MAX_COLS);
-        XftDrawStringUtf8(draw, col, font, x, y + line * line_h, (const FcChar8 *)p, (int)(end - p));
+// Breaks lines before any (, [, or { and wraps at MAX_COLS.
+// Returns total lines generated; draws up to TITLE_LINES, scrolling if needed.
+static int draw_title_with_brackets(XftDraw *draw, XftColor *col, XftFont *font,
+                                    int x, int y, int line_h, const char *title, int scroll_pos) {
+    char lines[16][128];
+    int nlines = 0;
+    const char *p = title;
+
+    while (*p && nlines < 16) {
+        while (*p == ' ') p++;
+        if (!*p) break;
+
+        const char *cur = p;
+        const char *last_space = NULL;
+        int chars = 0;
+
+        while (*cur && chars < MAX_COLS) {
+            if (cur > p && is_open_bracket(*cur)) {
+                break; // force line break before opening bracket
+            }
+            if (*cur == ' ') last_space = cur;
+            cur = utf8_advance(cur, 1);
+            chars++;
+        }
+
+        const char *end = cur;
+        if (*cur && !is_open_bracket(*cur) && last_space && last_space > p) {
+            end = last_space;
+        }
+
+        // Trim trailing spaces
+        const char *trim = end;
+        while (trim > p && *(trim - 1) == ' ') trim--;
+
+        size_t len = (size_t)(trim - p);
+        if (len >= sizeof(lines[0])) len = sizeof(lines[0]) - 1;
+        memcpy(lines[nlines], p, len);
+        lines[nlines][len] = '\0';
+        nlines++;
+
         p = end;
     }
+
+    if (nlines == 0) return 0;
+
+    // If it fits in 3 lines, draw statically
+    if (nlines <= TITLE_LINES) {
+        for (int i = 0; i < nlines; i++) {
+            XftDrawStringUtf8(draw, col, font, x, y + i * line_h,
+                              (const FcChar8 *)lines[i], strlen(lines[i]));
+        }
+        return 0; // no scrolling needed
+    }
+
+    // More than 3 lines: smoothly scroll line-by-line
+    int start = (scroll_pos / 6) % nlines;
+    for (int i = 0; i < TITLE_LINES; i++) {
+        int idx = (start + i) % nlines;
+        XftDrawStringUtf8(draw, col, font, x, y + i * line_h,
+                          (const FcChar8 *)lines[idx], strlen(lines[idx]));
+    }
+    return 1; // scrolling active
 }
 
 static void draw_scrolling_line(XftDraw *draw, XftColor *col, XftFont *font,
@@ -128,6 +165,8 @@ static pid_t spawn_art_fetch(const char *art_url) {
     unlink("/tmp/dwm-art.ready");
     pid_t pid = fork();
     if (pid == 0) {
+        // Restore default SIGCHLD so system() can waitpid() properly
+        signal(SIGCHLD, SIG_DFL);
         setenv("ART_URL", art_url, 1);
         int rc = 1;
         if (strncmp(art_url, "file://", 7) == 0) {
@@ -135,7 +174,7 @@ static pid_t spawn_art_fetch(const char *art_url) {
             rc = system("magick \"$ART_PATH\" -resize 84x84^ -gravity center -extent 84x84 "
                         "-colorspace Gray -depth 8 gray:/tmp/dwm-art.gray 2>/dev/null");
         } else if (strncmp(art_url, "http", 4) == 0) {
-            rc = system("curl -sL --max-time 3 \"$ART_URL\" -o /tmp/dwm-art.img && "
+            rc = system("curl -sL --max-time 4 \"$ART_URL\" -o /tmp/dwm-art.img && "
                         "magick /tmp/dwm-art.img -resize 84x84^ -gravity center -extent 84x84 "
                         "-colorspace Gray -depth 8 gray:/tmp/dwm-art.gray 2>/dev/null");
         }
@@ -154,10 +193,17 @@ static int load_ready_art(Display *dpy, int scr, Pixmap art_pix, GC gc) {
     unlink("/tmp/dwm-art.ready");
     if (n != sizeof(gray)) return 0;
 
-    uint32_t *pixels = malloc(ART_SZ * ART_SZ * sizeof(uint32_t));
-    if (!pixels) return 0;
+    char *data = calloc(ART_SZ * ART_SZ, 4);
+    if (!data) return 0;
 
-    const uint32_t pal[4] = { COL_BG, COL_DITH1, COL_DITH2, COL_DITH3 };
+    XImage *img = XCreateImage(dpy, DefaultVisual(dpy, scr), DefaultDepth(dpy, scr),
+                               ZPixmap, 0, data, ART_SZ, ART_SZ, 32, 0);
+    if (!img) {
+        free(data);
+        return 0;
+    }
+
+    const unsigned long pal[4] = { COL_BG, COL_DITH1, COL_DITH2, COL_DITH3 };
     for (int y = 0; y < ART_SZ; y++) {
         for (int x = 0; x < ART_SZ; x++) {
             int val = gray[y * ART_SZ + x];
@@ -165,18 +211,12 @@ static int load_ready_art(Display *dpy, int scr, Pixmap art_pix, GC gc) {
             int idx = (val + thresh / 3) / 64;
             if (idx < 0) idx = 0;
             if (idx > 3) idx = 3;
-            pixels[y * ART_SZ + x] = pal[idx];
+            XPutPixel(img, x, y, pal[idx]);
         }
     }
 
-    XImage *img = XCreateImage(dpy, DefaultVisual(dpy, scr), DefaultDepth(dpy, scr),
-                               ZPixmap, 0, (char *)pixels, ART_SZ, ART_SZ, 32, 0);
-    if (img) {
-        XPutImage(dpy, art_pix, gc, img, 0, 0, 0, 0, ART_SZ, ART_SZ);
-        XDestroyImage(img);
-    } else {
-        free(pixels);
-    }
+    XPutImage(dpy, art_pix, gc, img, 0, 0, 0, 0, ART_SZ, ART_SZ);
+    XDestroyImage(img);
     return 1;
 }
 
@@ -255,7 +295,7 @@ int main(void) {
     char title[256] = "No Track", artist[256] = "", status[32] = "STOPPED";
     char art_url[512] = "", last_art_url[512] = "__init__";
     double pos_sec = 0.0, len_sec = 0.0;
-    int scroll_pos = 0, dirty = 1, art_pending = 0;
+    int scroll_pos = 0, dirty = 1, art_pending = 0, title_scrolls = 0;
 
     long long last_meta = 0, last_scroll = now_ms(), last_sec_tick = now_ms();
     struct pollfd pfd = { .fd = ConnectionNumber(dpy), .events = POLLIN };
@@ -289,7 +329,7 @@ int main(void) {
             dirty = 1;
         }
 
-        int needs_scroll = (utf8_strlen(title) > MAX_COLS * TITLE_LINES) || (utf8_strlen(artist) > MAX_COLS);
+        int needs_scroll = title_scrolls || (utf8_strlen(artist) > MAX_COLS);
         if (needs_scroll && t - last_scroll >= 180) {
             scroll_pos++;
             last_scroll = t;
@@ -311,7 +351,7 @@ int main(void) {
             XDrawRectangle(dpy, buf, gc, 12, 32, ART_SZ, ART_SZ);
 
             int rx_col = 108;
-            draw_wrapped_or_scrolling_title(draw, &c_fg, font, rx_col, 46, 18, title, scroll_pos);
+            title_scrolls = draw_title_with_brackets(draw, &c_fg, font, rx_col, 46, 18, title, scroll_pos);
             draw_scrolling_line(draw, &c_mut, font, rx_col, 108, artist[0] ? artist : "-", scroll_pos);
 
             char t_pos[16], t_len[16], bar_str[64];
