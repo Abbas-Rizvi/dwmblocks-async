@@ -13,6 +13,7 @@
 #define BLOCKS(X) \
     X("", SB "/sb-mem",        5,  1) \
     X("", SB "/sb-cpu",        5,  5) \
+    X("", SB "/sb-gpu",        5,  6) \
     X("", SB "/sb-battery",    30, 2) \
     X("", SB "/sb-brightness", 0,  11) \
     X("", SB "/sb-volume",     0,  10) \

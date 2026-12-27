@@ -1,0 +1,10 @@
+#!/bin/sh
+# Auto-hide on machines without an NVIDIA GPU
+[ -e /dev/nvidia0 ] && command -v nvidia-smi >/dev/null 2>&1 || exit 0
+
+case "$BLOCK_BUTTON" in
+    1) "$HOME/programs/dwmblocks-async/functions/bin/scripts/toggle-popup" gpu-popup ;;
+esac
+
+util=$(nvidia-smi --query-gpu=utilization.gpu --format=csv,noheader,nounits 2>/dev/null | head -n1 | tr -d ' ')
+[ -n "$util" ] && printf "GPU %s%%\n" "$util"
