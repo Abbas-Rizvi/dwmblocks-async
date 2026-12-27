@@ -4,3 +4,6 @@ compile_commands.json
 
 # Compiled C popup binaries
 functions/bin/*-popup
+
+# Compiled C popup binaries
+functions/bin/*-popup
