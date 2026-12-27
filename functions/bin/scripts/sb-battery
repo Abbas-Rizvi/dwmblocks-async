@@ -1,0 +1,37 @@
+#!/bin/sh
+BIN="$HOME/programs/dwmblocks-async/functions/bin"
+
+total_now=0
+total_full=0
+any_bat=0
+
+for bat in /sys/class/power_supply/BAT*; do
+    [ -d "$bat" ] || continue
+    any_bat=1
+    if [ -r "$bat/energy_now" ] && [ -r "$bat/energy_full" ]; then
+        now=$(cat "$bat/energy_now")
+        full=$(cat "$bat/energy_full")
+    elif [ -r "$bat/charge_now" ] && [ -r "$bat/charge_full" ]; then
+        now=$(cat "$bat/charge_now")
+        full=$(cat "$bat/charge_full")
+    else
+        continue
+    fi
+    total_now=$((total_now + now))
+    total_full=$((total_full + full))
+done
+
+# Auto-hide on desktop (no battery)
+[ "$any_bat" -eq 0 ] && exit 0
+
+case "$BLOCK_BUTTON" in
+    1) "$HOME/programs/dwmblocks-async/functions/bin/scripts/toggle-popup" bat-popup ;;
+esac
+
+if [ "$total_full" -gt 0 ]; then
+    cap=$(( total_now * 100 / total_full ))
+else
+    cap=$(cat /sys/class/power_supply/BAT0/capacity 2>/dev/null || echo 0)
+fi
+
+printf "🔋 %d%%\n" "$cap"

@@ -1,33 +1,22 @@
 #ifndef CONFIG_H
 #define CONFIG_H
 
-// String used to delimit block outputs in the status.
-#define DELIMITER "  "
-
-// Maximum number of Unicode characters that a block can output.
-#define MAX_BLOCK_OUTPUT_LENGTH 45
-
-// Control whether blocks are clickable.
+#define DELIMITER " | "
+#define MAX_BLOCK_OUTPUT_LENGTH 60
 #define CLICKABLE_BLOCKS 1
-
-// Control whether a leading delimiter should be prepended to the status.
 #define LEADING_DELIMITER 0
-
-// Control whether a trailing delimiter should be appended to the status.
 #define TRAILING_DELIMITER 0
 
-// Define blocks for the status feed as X(icon, cmd, interval, signal).
-#define BLOCKS(X)             \
-    X("", "sb-mail", 600, 1)  \
-    X("", "sb-music", 0, 2)   \
-    X("", "sb-disk", 1800, 3) \
-    X("", "sb-memory", 10, 4) \
-    X("", "sb-swap", 10, 0)   \
-    X("", "sb-loadavg", 5, 5) \
-    X("", "sb-mic", 0, 6)     \
-    X("", "sb-record", 0, 7)  \
-    X("", "sb-volume", 0, 8)  \
-    X("", "sb-battery", 5, 9) \
-    X("", "sb-date", 1, 10)
+#define SB "/home/abbas/programs/dwmblocks-async/functions/bin/scripts"
 
-#endif  // CONFIG_H
+// X(icon, cmd, interval, signal)
+#define BLOCKS(X) \
+    X("", SB "/sb-mem",        5,  1) \
+    X("", SB "/sb-cpu",        5,  5) \
+    X("", SB "/sb-battery",    30, 2) \
+    X("", SB "/sb-brightness", 0,  11) \
+    X("", SB "/sb-volume",     0,  10) \
+    X("", SB "/sb-network",    15, 3) \
+    X("", SB "/sb-clock",      60, 4)
+
+#endif // CONFIG_H

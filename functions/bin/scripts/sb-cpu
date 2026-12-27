@@ -1,0 +1,12 @@
+#!/bin/sh
+BIN="$HOME/programs/dwmblocks-async/functions/bin"
+case "$BLOCK_BUTTON" in
+    1) "$HOME/programs/dwmblocks-async/functions/bin/scripts/toggle-popup" sys-popup ;;
+esac
+read -r _ u1 n1 s1 i1 _ < /proc/stat
+sleep 0.2
+read -r _ u2 n2 s2 i2 _ < /proc/stat
+total=$(( (u2+n2+s2+i2) - (u1+n1+s1+i1) ))
+used=$(( (u2+n2+s2) - (u1+n1+s1) ))
+cpu=$(( total > 0 ? used * 100 / total : 0 ))
+printf "CPU %d%%\n" "$cpu"

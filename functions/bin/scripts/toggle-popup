@@ -1,0 +1,32 @@
+#!/bin/sh
+name="$1"
+bin="$HOME/programs/dwmblocks-async/functions/bin/$name"
+pidfile="/tmp/dwm-${name}.pid"
+
+# Toggle off if already running
+if [ -f "$pidfile" ]; then
+    pid=$(cat "$pidfile")
+    if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+        kill "$pid" 2>/dev/null || kill -9 "$pid" 2>/dev/null
+        rm -f "$pidfile"
+        exit 0
+    fi
+    rm -f "$pidfile"
+fi
+
+if pkill -x "$name" 2>/dev/null; then
+    exit 0
+fi
+
+# Launch detached with ALL inherited FDs > 2 closed
+(
+    for fd in /proc/$$/fd/*; do
+        fd_num="${fd##*/}"
+        case "$fd_num" in
+            0|1|2) ;;
+            *) eval "exec ${fd_num}>&-" 2>/dev/null || true ;;
+        esac
+    done
+    exec "$bin" </dev/null >/dev/null 2>&1
+) &
+echo "$!" > "$pidfile"

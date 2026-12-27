@@ -1,0 +1,15 @@
+#!/bin/sh
+case "$BLOCK_BUTTON" in
+    1) pkill -x sys-popup || setsid -f "/home/abbas/programs/dwmblocks-async/functions/bin/sys-popup" ;;
+esac
+
+mem=$(awk '/MemTotal/{t=$2} /MemAvailable/{a=$2} END{printf "%.1fG", (t-a)/1048576}' /proc/meminfo)
+
+read -r _ u1 n1 s1 i1 _ < /proc/stat
+sleep 0.2
+read -r _ u2 n2 s2 i2 _ < /proc/stat
+total=$(( (u2+n2+s2+i2) - (u1+n1+s1+i1) ))
+used=$(( (u2+n2+s2) - (u1+n1+s1) ))
+cpu=$(( total > 0 ? used * 100 / total : 0 ))
+
+printf "💻 %s %d%%\n" "$mem" "$cpu"

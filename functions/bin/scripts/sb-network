@@ -1,0 +1,17 @@
+#!/bin/sh
+BIN="$HOME/programs/dwmblocks-async/functions/bin"
+case "$BLOCK_BUTTON" in
+    1) "$HOME/programs/dwmblocks-async/functions/bin/scripts/toggle-popup" net-popup ;;
+esac
+
+ssid=$(nmcli -t -f active,ssid dev wifi 2>/dev/null | awk -F: '$1=="yes"{print $2; exit}')
+if [ -n "$ssid" ]; then
+    printf "🌐 %s\n" "$ssid"
+else
+    eth=$(nmcli -t -f TYPE,STATE,CONNECTION dev status 2>/dev/null | awk -F: '$1=="ethernet" && $2=="connected"{print $3; exit}')
+    if [ -n "$eth" ]; then
+        printf "🌐 %s\n" "$eth"
+    else
+        printf "🌐 Offline\n"
+    fi
+fi

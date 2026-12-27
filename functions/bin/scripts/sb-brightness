@@ -1,0 +1,13 @@
+#!/bin/sh
+BIN="$HOME/programs/dwmblocks-async/functions/bin"
+
+# Auto-hide on desktop (no laptop backlight)
+[ -n "$(ls -A /sys/class/backlight 2>/dev/null)" ] || exit 0
+
+case "$BLOCK_BUTTON" in
+    1) "$HOME/programs/dwmblocks-async/functions/bin/scripts/toggle-popup" bright-popup ;;
+    4) light -A 5 ;;
+    5) light -U 5 ;;
+esac
+cur=$(printf "%.0f" "$(light -G)")
+printf "☀️ %s\n" "$cur"
