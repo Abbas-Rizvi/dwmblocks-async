@@ -1,15 +1,63 @@
-#!/bin/sh
-BIN="$HOME/programs/dwmblocks-async/functions/bin"
-case "$BLOCK_BUTTON" in
-    1) "$HOME/programs/dwmblocks-async/functions/bin/scripts/toggle-popup" vol-popup ;;
-    3) wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle ;;
-    4) wpctl set-volume -l 1.0 @DEFAULT_AUDIO_SINK@ 5%+ ;;
-    5) wpctl set-volume @DEFAULT_AUDIO_SINK@ 5%- ;;
+#!/usr/bin/env bash
+
+BIN_DIR="$HOME/programs/dwmblocks-async/functions/bin"
+
+# Detect backend: pactl works on both PulseAudio and PipeWire (pipewire-pulse)
+if command -v pactl >/dev/null 2>&1 && pactl info >/dev/null 2>&1; then
+    BACKEND="pactl"
+elif command -v wpctl >/dev/null 2>&1; then
+    BACKEND="wpctl"
+else
+    echo "🔇 N/A"
+    exit 0
+fi
+
+# Handle bar clicks / scroll
+BTN="${BUTTON:-${BLOCK_BUTTON:-}}"
+case "$BTN" in
+    1)
+        if [[ -x "$BIN_DIR/vol-popup" ]]; then
+            "$BIN_DIR/scripts/toggle-popup" vol-popup >/dev/null 2>&1 &
+        else
+            setsid -f pavucontrol >/dev/null 2>&1
+        fi
+        ;;
+    2|3)
+        if [[ "$BACKEND" == "pactl" ]]; then
+            pactl set-sink-mute @DEFAULT_SINK@ toggle
+        else
+            wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle
+        fi
+        ;;
+    4)
+        if [[ "$BACKEND" == "pactl" ]]; then
+            pactl set-sink-volume @DEFAULT_SINK@ +5%
+        else
+            wpctl set-volume -l 1.5 @DEFAULT_AUDIO_SINK@ 5%+
+        fi
+        ;;
+    5)
+        if [[ "$BACKEND" == "pactl" ]]; then
+            pactl set-sink-volume @DEFAULT_SINK@ -5%
+        else
+            wpctl set-volume @DEFAULT_AUDIO_SINK@ 5%-
+        fi
+        ;;
 esac
-out=$(wpctl get-volume @DEFAULT_AUDIO_SINK@)
-vol=$(printf "%s" "$out" | awk '{printf "%.0f", $2 * 100}')
-case "$out" in
-    *MUTED*) icon="🔇" ;;
-    *)       icon="🔊" ;;
-esac
-printf "%s %s%%\n" "$icon" "$vol"
+
+# Read current volume and mute state
+if [[ "$BACKEND" == "pactl" ]]; then
+    VOL=$(pactl get-sink-volume @DEFAULT_SINK@ | grep -oP '\d+(?=%)' | head -n1)
+    MUTE=$(pactl get-sink-mute @DEFAULT_SINK@ | awk '{print $2}')
+    [[ "$MUTE" == "yes" ]] && MUTED=1 || MUTED=0
+else
+    OUT=$(wpctl get-volume @DEFAULT_AUDIO_SINK@)
+    VOL=$(awk '{printf "%.0f", $2 * 100}' <<< "$OUT")
+    grep -q "MUTED" <<< "$OUT" && MUTED=1 || MUTED=0
+fi
+
+if [[ "$MUTED" -eq 1 ]]; then
+    echo "🔇 ${VOL}%"
+else
+    echo "🔊 ${VOL}%"
+fi

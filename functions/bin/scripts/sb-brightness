@@ -1,8 +1,61 @@
 #!/bin/sh
 BIN="$HOME/programs/dwmblocks-async/functions/bin"
 
-# Auto-hide on desktop (no laptop backlight)
-[ -n "$(ls -A /sys/class/backlight 2>/dev/null)" ] || exit 0
+# Desktop fallback (no laptop backlight): night mode / flux control
+if [ -z "$(ls -A /sys/class/backlight 2>/dev/null)" ]; then
+    STATE_FILE="/tmp/dwm-nightmode"
+    night_on=0
+    night_lvl=50
+    if [ -r "$STATE_FILE" ]; then
+        read -r night_on night_lvl < "$STATE_FILE" 2>/dev/null || true
+    fi
+    case "$night_on" in ''|*[!0-9]*) night_on=0 ;; esac
+    case "$night_lvl" in ''|*[!0-9]*) night_lvl=50 ;; esac
+    [ "$night_lvl" -lt 0 ] && night_lvl=0
+    [ "$night_lvl" -gt 100 ] && night_lvl=100
+
+    apply_night() {
+        printf "%d %d\n" "$1" "$2" > "$STATE_FILE"
+        if [ "$1" -eq 0 ]; then
+            (pkill -x xflux 2>/dev/null; redshift -x >/dev/null 2>&1) &
+        else
+            k=$((6500 - $2 * 45))
+            (if command -v redshift >/dev/null 2>&1; then
+                redshift -P -O "$k" >/dev/null 2>&1
+            elif command -v xflux >/dev/null 2>&1; then
+                pkill -x xflux 2>/dev/null
+                xflux -l 43.8 -g -79.1 -k "$k" >/dev/null 2>&1
+            fi) &
+        fi
+    }
+
+    case "$BLOCK_BUTTON" in
+        1) "$BIN/scripts/toggle-popup" night-popup ;;
+        3)
+            if [ "$night_on" -eq 0 ]; then night_on=1; else night_on=0; fi
+            apply_night "$night_on" "$night_lvl"
+            ;;
+        4)
+            night_lvl=$((night_lvl + 5))
+            [ "$night_lvl" -gt 100 ] && night_lvl=100
+            night_on=1
+            apply_night "$night_on" "$night_lvl"
+            ;;
+        5)
+            night_lvl=$((night_lvl - 5))
+            [ "$night_lvl" -lt 0 ] && night_lvl=0
+            night_on=1
+            apply_night "$night_on" "$night_lvl"
+            ;;
+    esac
+
+    if [ "$night_on" -eq 1 ]; then
+        printf "🌙 %dK\n" "$((6500 - night_lvl * 45))"
+    else
+        printf "🌙\n"
+    fi
+    exit 0
+fi
 
 case "$BLOCK_BUTTON" in
     1) "$HOME/programs/dwmblocks-async/functions/bin/scripts/toggle-popup" bright-popup ;;
